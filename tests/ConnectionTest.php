@@ -4,16 +4,21 @@ declare(strict_types=1);
 
 namespace Doctrine\DBAL\Tests;
 
+use Closure;
 use Doctrine\DBAL\Cache\QueryCacheProfile;
 use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ConnectionException;
 use Doctrine\DBAL\Driver;
+use Doctrine\DBAL\Driver\API\ExceptionConverter;
 use Doctrine\DBAL\Driver\Connection as DriverConnection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception;
+use Doctrine\DBAL\Exception\DeadlockRolledBackTransaction;
+use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Query;
 use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Schema\AbstractSchemaManager;
 use Doctrine\DBAL\Schema\SchemaManagerFactory;
@@ -755,5 +760,88 @@ class ConnectionTest extends TestCase
         $this->expectExceptionMessage('Rollback got triggered');
         $connection->transactional(static function (): void {
         });
+    }
+
+    /** @param Closure(Connection): void $nestedTransaction */
+    #[DataProvider('savepointDeadlockProvider')]
+    public function testDeadlockOnSavepoint(string $deadlockingStatement, Closure $nestedTransaction): void
+    {
+        $driverConnection = self::createStub(DriverConnection::class);
+        $driverConnection->method('exec')
+            ->willReturnCallback(static fn (string $sql): int => $sql === $deadlockingStatement
+                ? throw self::createStub(Driver\Exception::class)
+                : 0);
+
+        $connection = new Connection([], self::createDriverReportingDeadlocks($driverConnection));
+        $connection->beginTransaction();
+
+        try {
+            $nestedTransaction($connection);
+        } catch (DeadlockRolledBackTransaction) {
+        }
+
+        self::assertSame(1, $connection->getTransactionNestingLevel());
+    }
+
+    /** @return iterable<string, array{string, Closure(Connection): void}> */
+    public static function savepointDeadlockProvider(): iterable
+    {
+        yield 'creating the savepoint' => [
+            'SAVEPOINT',
+            static function (Connection $connection): void {
+                $connection->beginTransaction();
+            },
+        ];
+
+        yield 'rolling back to the savepoint' => [
+            'ROLLBACK TO SAVEPOINT',
+            static function (Connection $connection): void {
+                $connection->beginTransaction();
+                $connection->rollBack();
+            },
+        ];
+    }
+
+    public function testDeadlockOnCommit(): void
+    {
+        $driverConnection = $this->createMock(DriverConnection::class);
+        $driverConnection->expects(self::once())
+            ->method('beginTransaction');
+        $driverConnection->method('commit')
+            ->willThrowException(self::createStub(Driver\Exception::class));
+
+        $connection = new Connection([], self::createDriverReportingDeadlocks($driverConnection));
+        $connection->beginTransaction();
+
+        $this->expectException(DeadlockRolledBackTransaction::class);
+
+        $connection->commit();
+    }
+
+    private static function createDriverReportingDeadlocks(DriverConnection $connection): Driver
+    {
+        $platform = self::createStub(AbstractPlatform::class);
+        $platform->method('supportsSavepoints')
+            ->willReturn(true);
+        $platform->method('createSavePoint')
+            ->willReturn('SAVEPOINT');
+        $platform->method('rollbackSavePoint')
+            ->willReturn('ROLLBACK TO SAVEPOINT');
+
+        $exceptionConverter = self::createStub(ExceptionConverter::class);
+        $exceptionConverter->method('convert')
+            ->willReturnCallback(static function (Driver\Exception $exception, ?Query $query): DriverException {
+                return new DeadlockRolledBackTransaction($exception, $query);
+            });
+
+        $driver = self::createStub(Driver::class);
+        $driver->method('connect')
+            ->willReturn($connection);
+        $driver->method('getDatabasePlatform')
+            ->willReturn($platform);
+        $driver->method('getExceptionConverter')
+            ->willReturn($exceptionConverter);
+
+        return $driver;
     }
 }
