@@ -17,6 +17,7 @@ use Doctrine\DBAL\Driver\Statement as DriverStatement;
 use Doctrine\DBAL\Exception\CommitFailedRollbackOnly;
 use Doctrine\DBAL\Exception\ConnectionLost;
 use Doctrine\DBAL\Exception\DeadlockException;
+use Doctrine\DBAL\Exception\DeadlockRolledBackTransaction;
 use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
 use Doctrine\DBAL\Exception\NoActiveTransaction;
@@ -104,6 +105,11 @@ class Connection implements ServerVersionProvider
      * Flag that indicates whether the current transaction is marked for rollback only.
      */
     private bool $isRollbackOnly = false;
+
+    /**
+     * Flag that indicates whether the database has rolled back the current transaction, including its savepoints.
+     */
+    private bool $isRolledBackByDatabase = false;
 
     private SchemaManagerFactory $schemaManagerFactory;
 
@@ -412,6 +418,7 @@ class Connection implements ServerVersionProvider
     {
         $this->_conn                   = null;
         $this->transactionNestingLevel = 0;
+        $this->isRollbackOnly          = false;
     }
 
     /**
@@ -1052,13 +1059,21 @@ class Connection implements ServerVersionProvider
         ++$this->transactionNestingLevel;
 
         if ($this->transactionNestingLevel === 1) {
+            $this->isRolledBackByDatabase = false;
+
             try {
                 $connection->beginTransaction();
             } catch (Driver\Exception $e) {
                 throw $this->convertException($e);
             }
         } else {
-            $this->createSavepoint($this->_getNestedTransactionSavePointName());
+            try {
+                $this->createSavepoint($this->_getNestedTransactionSavePointName());
+            } catch (DeadlockRolledBackTransaction $e) {
+                --$this->transactionNestingLevel;
+
+                throw $e;
+            }
         }
     }
 
@@ -1069,7 +1084,7 @@ class Connection implements ServerVersionProvider
             throw NoActiveTransaction::new();
         }
 
-        if ($this->isRollbackOnly) {
+        if ($this->isRollbackOnly || $this->isRolledBackByDatabase) {
             throw CommitFailedRollbackOnly::new();
         }
 
@@ -1080,6 +1095,8 @@ class Connection implements ServerVersionProvider
                 try {
                     $connection->commit();
                 } catch (Driver\Exception $e) {
+                    $this->transactionNestingLevel = 0;
+
                     throw $this->convertException($e);
                 }
             } else {
@@ -1137,7 +1154,11 @@ class Connection implements ServerVersionProvider
             try {
                 $connection->rollBack();
             } catch (Driver\Exception $e) {
-                throw $this->convertException($e);
+                $exception = $this->convertException($e);
+
+                if (! $this->isRolledBackByDatabase) {
+                    throw $exception;
+                }
             } finally {
                 $this->isRollbackOnly = false;
 
@@ -1145,8 +1166,17 @@ class Connection implements ServerVersionProvider
                     $this->beginTransaction();
                 }
             }
+        } elseif ($this->isRolledBackByDatabase) {
+            --$this->transactionNestingLevel;
         } else {
-            $this->rollbackSavepoint($this->_getNestedTransactionSavePointName());
+            try {
+                $this->rollbackSavepoint($this->_getNestedTransactionSavePointName());
+            } catch (DeadlockRolledBackTransaction $e) {
+                --$this->transactionNestingLevel;
+
+                throw $e;
+            }
+
             --$this->transactionNestingLevel;
         }
     }
@@ -1254,6 +1284,10 @@ class Connection implements ServerVersionProvider
     {
         if ($this->transactionNestingLevel === 0) {
             throw NoActiveTransaction::new();
+        }
+
+        if ($this->isRolledBackByDatabase) {
+            return true;
         }
 
         return $this->isRollbackOnly;
@@ -1457,8 +1491,32 @@ class Connection implements ServerVersionProvider
 
         if ($exception instanceof ConnectionLost) {
             $this->close();
+        } elseif (
+            $exception instanceof DeadlockRolledBackTransaction
+            && $this->transactionNestingLevel > 0
+            && $this->_conn !== null
+        ) {
+            $this->isRolledBackByDatabase = true;
+            $this->replaceTransactionRolledBackByDatabase($this->_conn);
         }
 
         return $exception;
+    }
+
+    /**
+     * Starts a transaction in place of the one the database has rolled back, so that the statements executed until the
+     * outermost rollBack() don't autocommit. Failures are ignored: the next statement or rollBack() reports them.
+     */
+    private function replaceTransactionRolledBackByDatabase(DriverConnection $connection): void
+    {
+        try {
+            $connection->rollBack();
+        } catch (Driver\Exception) {
+        }
+
+        try {
+            $connection->beginTransaction();
+        } catch (Driver\Exception) {
+        }
     }
 }
